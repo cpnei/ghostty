@@ -673,6 +673,7 @@ pub const Surface = extern struct {
         in_keyevent: IMKeyEvent = .false,
         im_context: *gtk.IMMulticontext,
         im_composing: bool = false,
+        im_cursor: PreeditCursor = .{},
         im_buf: [128]u8 = undefined,
         im_len: u7 = 0,
 
@@ -3274,6 +3275,7 @@ pub const Surface = extern struct {
         const priv = self.private();
         priv.im_composing = true;
         priv.im_len = 0;
+        priv.im_cursor = .{};
 
         self.updateImePosition();
     }
@@ -3290,6 +3292,7 @@ pub const Surface = extern struct {
         // but then immediately sends a preedit change for the next symbol. With
         // composing set to false we won't commit this text. Therefore, we must
         // ensure it is set here.
+        if (!priv.im_composing) priv.im_cursor = .{};
         priv.im_composing = true;
 
         // We can't set our preedit on our surface unless we're realized.
@@ -3310,7 +3313,7 @@ pub const Surface = extern struct {
 
         // Update our preedit state in Ghostty core
         // log.warn("GTKIM: preedit change str={s}", .{str});
-        surface.preeditCallbackWithCursor(str, if (cursor >= 0) @intCast(cursor) else null) catch |err| {
+        surface.preeditCallbackWithCursor(str, priv.im_cursor.update(cursor)) catch |err| {
             log.warn(
                 "error in preedit callback err={}",
                 .{err},
@@ -3329,6 +3332,7 @@ pub const Surface = extern struct {
         // End our composing state for GTK, allowing us to commit the text.
         const priv = self.private();
         priv.im_composing = false;
+        priv.im_cursor = .{};
 
         // End our preedit state in Ghostty core
         const surface = priv.core_surface orelse return;
@@ -4928,6 +4932,40 @@ const Clipboard = struct {
         state: apprt.ClipboardRequest,
     };
 };
+
+/// Some input methods embed a cursor in the preedit string and always report
+/// position zero. As in upstream PR #12244, wait for a nonzero position before
+/// drawing our own cursor. Once seen, zero is a valid move to the start.
+const PreeditCursor = struct {
+    seen_nonzero: bool = false,
+
+    fn update(self: *PreeditCursor, position: c_int) ?usize {
+        if (position < 0) return null;
+        if (position > 0) self.seen_nonzero = true;
+        return if (self.seen_nonzero) @intCast(position) else null;
+    }
+};
+
+test "preedit cursor suppresses inline cursors until a position is provided" {
+    const testing = std.testing;
+    var cursor: PreeditCursor = .{};
+    try testing.expect(cursor.update(0) == null);
+    try testing.expect(cursor.update(0) == null);
+    try testing.expect(cursor.update(-1) == null);
+    try testing.expectEqual(@as(?usize, 2), cursor.update(2));
+    try testing.expectEqual(@as(?usize, 1), cursor.update(1));
+    try testing.expectEqual(@as(?usize, 0), cursor.update(0));
+    try testing.expect(cursor.update(-1) == null);
+    try testing.expectEqual(@as(?usize, 0), cursor.update(0));
+}
+
+test "preedit cursor resets detection for the next composition" {
+    const testing = std.testing;
+    var cursor: PreeditCursor = .{};
+    try testing.expectEqual(@as(?usize, 1), cursor.update(1));
+    cursor = .{};
+    try testing.expect(cursor.update(0) == null);
+}
 
 /// Compute a fraction [0.0, 1.0] from the supplied progress, which is clamped
 /// to [0, 100].
