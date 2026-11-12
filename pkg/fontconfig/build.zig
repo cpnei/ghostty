@@ -219,6 +219,9 @@ fn buildLib(b: *std.Build, options: anytype) !*std.Build.Step.Compile {
         });
     } else {
         try flags.appendSlice(b.allocator, &.{
+            "-fvisibility=hidden",
+            "-DFC_ATTRIBUTE_VISIBILITY_EXPORT=__attribute__((visibility(\"hidden\")))",
+
             "-DHAVE_FSTATFS",
             "-DHAVE_FSTATVFS",
             "-DHAVE_GETOPT",
