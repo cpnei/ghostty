@@ -1,0 +1,373 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -n "${GHOSTTY_REPO_DIR:-}" ]]; then
+    REPO_DIR="$GHOSTTY_REPO_DIR"
+elif git -C "$SCRIPT_DIR/.." rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    REPO_DIR="$(git -C "$SCRIPT_DIR/.." rev-parse --show-toplevel)"
+else
+    REPO_DIR="$HOME/Projects/ghostty"
+fi
+
+INSTALL_PREFIX="${GHOSTTY_INSTALL_PREFIX:-$HOME/.local/opt/ghostty-native-ime}"
+WRAPPER_BIN="${GHOSTTY_WRAPPER_BIN:-$HOME/.local/bin/ghostty}"
+DESKTOP_FILE="${GHOSTTY_DESKTOP_FILE:-$HOME/.local/share/applications/com.mitchellh.ghostty.desktop}"
+TOOLS_DIR="${GHOSTTY_TOOLS_DIR:-$HOME/.cache/ghostty-build-tools}"
+BASE_IMAGE="${GHOSTTY_BASE_IMAGE:-ubuntu:26.04}"
+BUILDER_IMAGE="${GHOSTTY_BUILDER_IMAGE:-ghostty-builder:${BASE_IMAGE//:/-}}"
+OPTIMIZE_MODE="${GHOSTTY_OPTIMIZE:-ReleaseFast}"
+
+if [[ -z "${ZIG_GLOBAL_CACHE_DIR:-}" ]]; then
+    mkdir -p "$TOOLS_DIR/cache"
+    export ZIG_GLOBAL_CACHE_DIR="$TOOLS_DIR/cache"
+fi
+
+TARGET_TAG=""
+FORCE_BUILD=0
+SKIP_FETCH=0
+SKIP_REBASE=0
+SKIP_PUSH=0
+FORK_REMOTE="${GHOSTTY_FORK_REMOTE:-fork}"
+
+usage() {
+    cat <<'EOF'
+Usage: ghostty-update [options]
+
+Rebase the local Ghostty fork onto the latest upstream stable release tag,
+push the rebased branch to the fork remote, build with debug symbols
+(-Doptimize=ReleaseFast -Dstrip=false), and install to
+~/.local/opt/ghostty-native-ime.
+
+Options:
+  --tag <vX.Y.Z>   Rebase onto a specific release tag instead of latest stable
+  --rebuild        Build and install even if already on the target commit
+  --no-rebase      Skip fetching, rebasing, and pushing; build & install HEAD as-is
+  --skip-fetch     Skip fetching tags from origin
+  --no-push        Skip pushing the rebased branch to the fork remote
+  -h, --help       Show this help message
+
+Environment overrides:
+  GHOSTTY_REPO_DIR        Path to local Ghostty checkout (auto-detected if run from repo)
+  GHOSTTY_BASE_IMAGE      Docker base image (default: ubuntu:26.04)
+  GHOSTTY_BUILDER_IMAGE   Docker builder tag (default: ghostty-builder:ubuntu-26.04)
+  GHOSTTY_INSTALL_PREFIX  Install directory (default: ~/.local/opt/ghostty-native-ime)
+  GHOSTTY_OPTIMIZE        Zig optimize mode (default: ReleaseFast)
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --tag)
+            TARGET_TAG="${2:-}"
+            if [[ -z "$TARGET_TAG" ]]; then
+                echo "error: --tag requires a version tag argument (e.g. v1.4.0)" >&2
+                exit 1
+            fi
+            shift 2
+            ;;
+        --rebuild|-f|--force)
+            FORCE_BUILD=1
+            shift
+            ;;
+        --no-rebase)
+            SKIP_REBASE=1
+            SKIP_FETCH=1
+            SKIP_PUSH=1
+            shift
+            ;;
+        --skip-fetch)
+            SKIP_FETCH=1
+            shift
+            ;;
+        --no-push)
+            SKIP_PUSH=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "error: unknown option '$1'" >&2
+            usage >&2
+            exit 1
+            ;;
+    esac
+done
+
+ensure_zig() {
+    local req_ver="$1"
+    if [[ -n "${GHOSTTY_ZIG_BIN:-}" && -x "${GHOSTTY_ZIG_BIN}" ]]; then
+        printf '%s\n' "$GHOSTTY_ZIG_BIN"
+        return 0
+    fi
+    if command -v zig >/dev/null 2>&1; then
+        local path_ver
+        path_ver="$(zig version 2>/dev/null || true)"
+        if [[ "$path_ver" == "$req_ver"* ]]; then
+            command -v zig
+            return 0
+        fi
+    fi
+
+    local zig_dir="$TOOLS_DIR/zig-x86_64-linux-${req_ver}"
+    local zig_bin="$zig_dir/zig"
+    if [[ -x "$zig_bin" ]]; then
+        printf '%s\n' "$zig_bin"
+        return 0
+    fi
+
+    mkdir -p "$TOOLS_DIR"
+    local tarball="$TOOLS_DIR/zig-${req_ver}.tar.xz"
+    local url="https://ziglang.org/download/${req_ver}/zig-x86_64-linux-${req_ver}.tar.xz"
+    echo "==> Downloading Zig ${req_ver} from ${url}..." >&2
+    curl -fL --retry 3 -o "$tarball" "$url"
+    tar -xJf "$tarball" -C "$TOOLS_DIR"
+    if [[ ! -x "$zig_bin" ]]; then
+        echo "error: extracted Zig binary not found at $zig_bin" >&2
+        return 1
+    fi
+    printf '%s\n' "$zig_bin"
+}
+
+host_has_build_deps() {
+    command -v msgfmt >/dev/null 2>&1 \
+        && command -v blueprint-compiler >/dev/null 2>&1 \
+        && command -v glib-compile-resources >/dev/null 2>&1 \
+        && pkg-config --exists gtk4 libadwaita-1 gtk4-layer-shell-0 2>/dev/null
+}
+
+ensure_builder_image() {
+    if docker image inspect "$BUILDER_IMAGE" >/dev/null 2>&1; then
+        local bp_ver
+        bp_ver="$(docker run --rm "$BUILDER_IMAGE" blueprint-compiler --version 2>/dev/null || true)"
+        if [[ "$bp_ver" == 0.2* ]]; then
+            return 0
+        fi
+    fi
+    echo "==> Building cached Docker build environment ($BUILDER_IMAGE from $BASE_IMAGE)..."
+    docker build -t "$BUILDER_IMAGE" - <<DOCKERFILE
+FROM ${BASE_IMAGE}
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \\
+    blueprint-compiler \\
+    ca-certificates \\
+    gettext \\
+    git \\
+    libadwaita-1-dev \\
+    libbz2-dev \\
+    libfontconfig-dev \\
+    libfreetype-dev \\
+    libglib2.0-dev-bin \\
+    libgtk-4-dev \\
+    libgtk4-layer-shell-dev \\
+    libharfbuzz-dev \\
+    libonig-dev \\
+    libwayland-dev \\
+    libx11-dev \\
+    libxcursor-dev \\
+    libxi-dev \\
+    libxml2-utils \\
+    libxrandr-dev \\
+    pkg-config \\
+    wayland-protocols \\
+    && sed -i 's/-mfpmath=sse -msse -msse2//g' /usr/lib/x86_64-linux-gnu/pkgconfig/graphene-1.0.pc \\
+    && sed -i 's/-Wl,--export-dynamic//g' /usr/lib/x86_64-linux-gnu/pkgconfig/gmodule-2.0.pc \\
+    && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends curl meson ninja-build \\
+    && curl -fL https://gitlab.gnome.org/GNOME/blueprint-compiler/-/archive/v0.20.0/blueprint-compiler-v0.20.0.tar.gz \\
+       | tar -xz -C /tmp \\
+    && meson setup /tmp/bp-build /tmp/blueprint-compiler-v0.20.0 --prefix=/usr \\
+    && ninja -C /tmp/bp-build install \\
+    && rm -rf /tmp/bp-build /tmp/blueprint-compiler-v0.20.0 /var/lib/apt/lists/*
+DOCKERFILE
+}
+
+cd "$REPO_DIR"
+
+REBASED=0
+if [[ "$SKIP_REBASE" -eq 0 ]]; then
+    if ! git diff --quiet || ! git diff --cached --quiet; then
+        echo "error: working tree in $REPO_DIR has uncommitted changes." >&2
+        echo "Please commit or stash them before running ghostty-update (or pass --no-rebase)." >&2
+        exit 1
+    fi
+
+    if [[ "$SKIP_FETCH" -eq 0 ]]; then
+        echo "==> Fetching latest release tags from origin..."
+        git fetch origin --tags --force
+    fi
+
+    if [[ -z "$TARGET_TAG" ]]; then
+        TARGET_TAG="$(
+            git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname \
+                | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+                | head -n 1
+        )"
+    fi
+
+    if [[ -z "$TARGET_TAG" ]]; then
+        echo "error: could not find any stable release tag matching vX.Y.Z" >&2
+        exit 1
+    fi
+
+    TARGET_COMMIT="$(git rev-parse --verify "${TARGET_TAG}^{commit}")"
+    CURRENT_BRANCH="$(git symbolic-ref --quiet --short HEAD || true)"
+    if [[ -z "$CURRENT_BRANCH" ]]; then
+        echo "error: repository is in detached HEAD state; checkout your patch branch first." >&2
+        exit 1
+    fi
+
+    # Determine the current upstream base commit beneath our local patches.
+    BASE_COMMIT=""
+    if git show-ref --verify --quiet refs/heads/main && git merge-base --is-ancestor main HEAD; then
+        BASE_COMMIT="$(git rev-parse "main^{commit}")"
+    elif NEAREST_TAG="$(git describe --tags --abbrev=0 --match 'v[0-9]*' HEAD 2>/dev/null)"; [[ -n "${NEAREST_TAG:-}" ]]; then
+        BASE_COMMIT="$(git rev-parse "${NEAREST_TAG}^{commit}")"
+    else
+        BASE_COMMIT="$(git merge-base HEAD "$TARGET_COMMIT")"
+    fi
+
+    echo "==> Repository : $REPO_DIR"
+    echo "==> Branch     : $CURRENT_BRANCH"
+    echo "==> Base commit: ${BASE_COMMIT:0:9}"
+    echo "==> Target tag : $TARGET_TAG (${TARGET_COMMIT:0:9})"
+
+    if [[ "$BASE_COMMIT" != "$TARGET_COMMIT" ]]; then
+        echo "==> Rebasing $CURRENT_BRANCH (${BASE_COMMIT:0:9}..HEAD) onto $TARGET_TAG..."
+        git rebase --onto "$TARGET_TAG" "$BASE_COMMIT" "$CURRENT_BRANCH"
+        if git show-ref --verify --quiet refs/heads/main; then
+            git branch -f main "$TARGET_COMMIT"
+        fi
+        REBASED=1
+    else
+        echo "==> Branch $CURRENT_BRANCH is already based on $TARGET_TAG."
+    fi
+
+    if [[ "$SKIP_PUSH" -eq 0 ]] && git remote get-url "$FORK_REMOTE" >/dev/null 2>&1; then
+        LOCAL_HEAD="$(git rev-parse HEAD)"
+        REMOTE_HEAD="$(git rev-parse --verify --quiet "refs/remotes/${FORK_REMOTE}/${CURRENT_BRANCH}" || true)"
+        if [[ "$REBASED" -eq 1 || "$LOCAL_HEAD" != "$REMOTE_HEAD" ]]; then
+            echo "==> Pushing $CURRENT_BRANCH to $FORK_REMOTE..."
+            git push --force-with-lease "$FORK_REMOTE" "$CURRENT_BRANCH"
+        else
+            echo "==> Remote $FORK_REMOTE/$CURRENT_BRANCH is already up to date (${LOCAL_HEAD:0:9})."
+        fi
+    fi
+else
+    echo "==> Repository : $REPO_DIR (skipping rebase/push)"
+fi
+
+REQ_ZIG_VER="$(sed -n 's/.*\.minimum_zig_version = "\([^"]*\)".*/\1/p' build.zig.zon | head -n 1)"
+if [[ -z "$REQ_ZIG_VER" ]]; then
+    REQ_ZIG_VER="0.17.0"
+fi
+ZIG_BIN="$(ensure_zig "$REQ_ZIG_VER")"
+echo "==> Zig binary : $ZIG_BIN ($("$ZIG_BIN" version))"
+
+INSTALLED_BIN="$INSTALL_PREFIX/bin/ghostty"
+HEAD_SHORT="$(git rev-parse --short=7 HEAD)"
+NEED_BUILD=0
+
+if [[ "$REBASED" -eq 1 || "$FORCE_BUILD" -eq 1 || ! -x "$INSTALLED_BIN" ]]; then
+    NEED_BUILD=1
+else
+    INSTALLED_VER="$("$INSTALLED_BIN" --version 2>/dev/null | head -n 1 || true)"
+    if [[ "$INSTALLED_VER" != *"$HEAD_SHORT"* ]] || ! file "$INSTALLED_BIN" | grep -q "not stripped"; then
+        NEED_BUILD=1
+    fi
+fi
+
+if [[ "$NEED_BUILD" -eq 0 ]]; then
+    echo "==> Installed binary is already up to date ($INSTALLED_VER) with debug symbols."
+    exit 0
+fi
+
+mkdir -p "$(dirname "$INSTALL_PREFIX")"
+STAGING_DIR="$(mktemp -d "${INSTALL_PREFIX}.staging.XXXXXX")"
+cleanup() {
+    rm -rf "$STAGING_DIR"
+}
+trap cleanup EXIT
+
+echo "==> Building Ghostty ($OPTIMIZE_MODE, debug symbols kept via -Dstrip=false)..."
+if host_has_build_deps; then
+    "$ZIG_BIN" build \
+        -p "$STAGING_DIR" \
+        -Doptimize="$OPTIMIZE_MODE" \
+        -Dstrip=false
+else
+    ensure_builder_image
+    docker run --rm \
+        --user "$(id -u):$(id -g)" \
+        -e HOME="$HOME" \
+        -e ZIG_GLOBAL_CACHE_DIR="$ZIG_GLOBAL_CACHE_DIR" \
+        -v "$REPO_DIR:$REPO_DIR" \
+        -v "$TOOLS_DIR:$TOOLS_DIR" \
+        -v "$STAGING_DIR:$STAGING_DIR" \
+        -w "$REPO_DIR" \
+        "$BUILDER_IMAGE" \
+        "$ZIG_BIN" build \
+            -p "$STAGING_DIR" \
+            -Doptimize="$OPTIMIZE_MODE" \
+            -Dstrip=false
+fi
+
+echo "==> Installing into $INSTALL_PREFIX..."
+mkdir -p "$INSTALL_PREFIX/bin" "$INSTALL_PREFIX/share"
+cp -a --remove-destination "$STAGING_DIR/bin/." "$INSTALL_PREFIX/bin/"
+cp -a --remove-destination "$STAGING_DIR/share/." "$INSTALL_PREFIX/share/"
+
+mkdir -p "$(dirname "$WRAPPER_BIN")"
+if [[ ! -x "$WRAPPER_BIN" ]]; then
+    cat >"$WRAPPER_BIN" <<'EOF'
+#!/bin/sh
+# Launch the locally compiled Ghostty with native IME composition cursors.
+native_prefix="$HOME/.local/opt/ghostty-native-ime"
+export GHOSTTY_BIN_DIR="$native_prefix/bin"
+export GHOSTTY_RESOURCES_DIR="$native_prefix/share/ghostty"
+exec "$native_prefix/bin/ghostty" "$@"
+EOF
+    chmod +x "$WRAPPER_BIN"
+fi
+
+if [[ ! -f "$DESKTOP_FILE" ]]; then
+    echo "==> Installing desktop entry at $DESKTOP_FILE..."
+    mkdir -p "$(dirname "$DESKTOP_FILE")"
+    cat >"$DESKTOP_FILE" <<EOF
+[Desktop Entry]
+Version=1.0
+Name=Ghostty
+Type=Application
+Comment=A terminal emulator
+TryExec=${WRAPPER_BIN}
+Exec=${WRAPPER_BIN} --gtk-single-instance=true --shell-integration-features=ssh-env
+Icon=com.mitchellh.ghostty
+Categories=System;TerminalEmulator;
+Keywords=terminal;tty;pty;
+StartupNotify=true
+StartupWMClass=com.mitchellh.ghostty
+Terminal=false
+Actions=new-window;
+X-GNOME-UsesNotifications=true
+X-TerminalArgExec=-e
+X-TerminalArgTitle=--title=
+X-TerminalArgAppId=--class=
+X-TerminalArgDir=--working-directory=
+X-TerminalArgHold=--wait-after-command
+DBusActivatable=false
+X-KDE-Shortcuts=Ctrl+Alt+T
+
+[Desktop Action new-window]
+Name=New Window
+Exec=${WRAPPER_BIN} --gtk-single-instance=true --shell-integration-features=ssh-env
+EOF
+    command -v update-desktop-database >/dev/null 2>&1 \
+        && update-desktop-database "$(dirname "$DESKTOP_FILE")" || true
+fi
+
+echo "==> Verifying installed binary..."
+file "$INSTALL_PREFIX/bin/ghostty"
+"$WRAPPER_BIN" --version
+echo "==> Done! Restart Ghostty (or open a new instance) to run the updated build."
